@@ -19398,6 +19398,20 @@ function enterReadingView(text, images, highlights, lines) {
           }
           readingView.appendChild(fig);
         }
+      } else if (img.source === "plate") {
+        // v4.256: 🗺 plate (author-added map/art shown SEPARATE from the
+        // text). Full-width framed figure between paragraphs — the Audio-
+        // view counterpart of its own page in Book view.
+        el.classList.add("plate-image");
+        const fig = document.createElement("figure");
+        fig.className = "plate-image-wrap";
+        fig.appendChild(el);
+        if (img.alt) {
+          const cap = document.createElement("figcaption");
+          cap.textContent = img.alt;
+          fig.appendChild(cap);
+        }
+        readingView.appendChild(fig);
       } else {
         readingView.appendChild(el);
       }
@@ -19544,6 +19558,11 @@ function enterReadingView(text, images, highlights, lines) {
   // Trailing images (anchored past the final sentence, or the catch-all
   // bucket for malformed indexes) — render them at the bottom.
   flushImagesAt(sentences.length);
+  // v4.256: re-mount the floating 🗺 peek button (innerHTML wipe above
+  // detached it) and sync its visibility to this clip's plates.
+  if (typeof _mountMapPeekBtn === "function") {
+    try { _mountMapPeekBtn(); } catch {}
+  }
   activeSentenceIdx = -1;
   // v583: a fresh reading-view build means new sentence spans, so
   // the cached _selectedSentenceIdx points at a stale element. Reset
@@ -24605,6 +24624,184 @@ async function _animRemoveCueForSentence() {
   setStatus(`✓ Removed animation from sentence ${idx + 1}.`);
 }
 
+// ── v4.256: 🗺 plates — maps/art shown SEPARATE from the text ──────────
+// A plate is a clip.images entry {layout:"page", source:"plate"}, so the
+// EXISTING image machinery renders it: its own numberless page in Book
+// view (_bookViewV3MakeImagePage via the layout:"page" branch), a framed
+// figure between paragraphs in Audio view (flushImagesAt's plate branch),
+// synced on the clip like imported images, and — because it never touches
+// clip.text — GitHub pushes round-trip untouched. The 🗺 peek button
+// (floating over the reading view + in the book-view nav pill) reopens
+// every plate on demand, solving the audiobook two-app map problem.
+async function _animSavePlateForSentence(opts) {
+  opts = opts || {};
+  const idx = _animSentenceIdx;
+  if (idx == null || !_currentClipId) {
+    _hideAnimatePalette();
+    return;
+  }
+  if (!opts.blob) {
+    setStatus("Pick an image first.", true);
+    return; // keep the palette open so the author can choose a file
+  }
+  // Same downscale guard as scenes so a huge map can't blank on phones.
+  const storeBlob = await _animDownscaleImageBlob(opts.blob);
+  let dataUrl;
+  try {
+    dataUrl =
+      "data:" + (storeBlob.type || "image/png") + ";base64," +
+      (await _blobToBase64(storeBlob));
+  } catch (e) {
+    setStatus("Couldn't read the image — see console.", true);
+    console.warn("[plate] encode failed:", e);
+    return;
+  }
+  const caption = (opts.caption || "").trim();
+  const clipId = _currentClipId;
+  await _mutateClipAtomic(clipId, (c) => {
+    if (!Array.isArray(c.images)) c.images = [];
+    c.images.push({
+      sentence_index: idx, // renders immediately BEFORE this sentence
+      src: dataUrl,
+      alt: caption,
+      layout: "page",  // Book view: its own page
+      source: "plate", // Audio-view framed figure + 🗺 peek filter
+    });
+  });
+  // Rebuild the reading view so the plate shows now, preserving the
+  // reader's place (same capture/restore as the cut path).
+  const scrollEl = document.scrollingElement || document.documentElement;
+  const pageScroll = scrollEl ? scrollEl.scrollTop : 0;
+  const rvScroll = readingView ? readingView.scrollTop : 0;
+  const fresh = await getClip(clipId);
+  enterReadingView(
+    fresh.text || "",
+    fresh.images || [],
+    Array.isArray(_readingViewHighlights) ? _readingViewHighlights : [],
+    fresh.lines
+  );
+  if (scrollEl) scrollEl.scrollTop = pageScroll;
+  if (readingView) readingView.scrollTop = rvScroll;
+  try { if (typeof _applyAnnotationMarkers === "function") _applyAnnotationMarkers(fresh); } catch {}
+  try { if (typeof _animLoadCues === "function") _animLoadCues(fresh); } catch {}
+  // Best-effort sync push so the plate travels cross-device right away
+  // (mirrors _bookPersistImages).
+  try { if (typeof _syncPushClip === "function") await _syncPushClip(fresh); } catch {}
+  _updateMapPeekBtn(fresh);
+  _hideAnimatePalette();
+  setStatus(
+    `🗺 Plate added before sentence ${idx + 1} — its own page in Book view; tap 🗺 anytime to view.`
+  );
+}
+
+function _clipPlates(clip) {
+  return (clip && Array.isArray(clip.images) ? clip.images : []).filter(
+    (im) => im && (im.url || im.src) && im.source === "plate"
+  );
+}
+
+// Cache of the loaded clip's plates so the peek open doesn't hit IDB.
+let _mapPeekPlates = [];
+
+async function _updateMapPeekBtn(clipOrNull) {
+  let clip = clipOrNull;
+  if (!clip) {
+    try { clip = _currentClipId != null ? await getClip(_currentClipId) : null; } catch {}
+  }
+  _mapPeekPlates = _clipPlates(clip);
+  const show = _mapPeekPlates.length > 0;
+  const btn = document.getElementById("map-peek-btn");
+  if (btn) btn.hidden = !show;
+  const navBtn = document.getElementById("book-view-map-btn");
+  if (navBtn) navBtn.hidden = !show;
+}
+
+// The floating 🗺 inside the scrolling reading view. Re-mounted by
+// enterReadingView after every rebuild (innerHTML wipe detaches it) —
+// same self-healing posture as the anim stage. position:sticky inside
+// the scroll container keeps it pinned top-right while reading.
+function _mountMapPeekBtn() {
+  if (!readingView) return;
+  let btn = document.getElementById("map-peek-btn");
+  if (!btn) {
+    btn = document.createElement("button");
+    btn.id = "map-peek-btn";
+    btn.type = "button";
+    btn.title = "View this chapter's maps & plates";
+    btn.setAttribute("aria-label", "View this chapter's maps and plates");
+    btn.textContent = "🗺";
+    btn.hidden = true;
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      _openMapPeek();
+    });
+  }
+  readingView.insertBefore(btn, readingView.firstChild);
+}
+
+function _openMapPeek() {
+  if (!_mapPeekPlates.length) {
+    setStatus("No plates in this chapter yet — 🎬 Animate → 🗺 Plate adds one.");
+    return;
+  }
+  let ov = document.getElementById("map-peek-overlay");
+  if (!ov) {
+    ov = document.createElement("div");
+    ov.id = "map-peek-overlay";
+    ov.innerHTML =
+      '<button type="button" class="map-peek-close" aria-label="Close">×</button>' +
+      '<div class="map-peek-scroll"></div>';
+    ov.addEventListener("click", (e) => {
+      // Tap the scrim or × to dismiss; taps on the image itself don't
+      // close (the reader may be mid pinch-zoom).
+      if (e.target === ov || e.target.closest(".map-peek-close") ||
+          e.target.classList.contains("map-peek-scroll")) {
+        _closeMapPeek();
+      }
+    });
+    document.body.appendChild(ov);
+  }
+  const wrap = ov.querySelector(".map-peek-scroll");
+  wrap.innerHTML = "";
+  for (const im of _mapPeekPlates) {
+    const fig = document.createElement("figure");
+    const img = document.createElement("img");
+    img.src = im.url || im.src;
+    img.alt = im.alt || "";
+    img.decoding = "async";
+    fig.appendChild(img);
+    if (im.alt) {
+      const cap = document.createElement("figcaption");
+      cap.textContent = im.alt;
+      fig.appendChild(cap);
+    }
+    wrap.appendChild(fig);
+  }
+  ov.dataset.open = "1";
+  document.addEventListener("keydown", _mapPeekEscClose);
+}
+
+function _closeMapPeek() {
+  const ov = document.getElementById("map-peek-overlay");
+  if (ov) delete ov.dataset.open;
+  document.removeEventListener("keydown", _mapPeekEscClose);
+}
+
+function _mapPeekEscClose(e) {
+  if (e.key === "Escape") _closeMapPeek();
+}
+
+// Book-view nav pill's 🗺 (static markup, hidden until plates exist).
+{
+  const navMapBtn = document.getElementById("book-view-map-btn");
+  if (navMapBtn) {
+    navMapBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      _openMapPeek();
+    });
+  }
+}
+
 if (animateModeBtn) {
   animateModeBtn.addEventListener("click", () => _setAnimMode(!_animMode));
 }
@@ -24623,6 +24820,7 @@ if (animatePalette) {
       _animPendingEffect = "badge";
       if (animateLabel) {
         animateLabel.hidden = false;
+        animateLabel.placeholder = "Badge text…"; // v4.256: plate may have changed it
         animateLabel.focus();
       }
       if (animateSave) animateSave.hidden = false;
@@ -24637,6 +24835,23 @@ if (animatePalette) {
       }
       if (animateFrames) animateFrames.hidden = false;
       if (animateFps) animateFps.hidden = false;
+      if (animateSave) animateSave.hidden = false;
+    } else if (effect === "plate") {
+      // v4.256: 🗺 plate — NOT an animation cue. Lands on clip.images with
+      // layout:"page", so it shows SEPARATE from the text: its own page in
+      // Book view, a framed figure between paragraphs in Audio view, and
+      // on demand under the 🗺 peek button. File picker + optional caption.
+      _animPendingEffect = "plate";
+      _animPendingSheetBlob = null;
+      if (animateLabel) {
+        animateLabel.hidden = false;
+        animateLabel.placeholder = "Caption (optional)";
+        animateLabel.value = "";
+      }
+      if (animateSpriteFile) {
+        animateSpriteFile.hidden = false;
+        animateSpriteFile.click();
+      }
       if (animateSave) animateSave.hidden = false;
     } else {
       _animSaveCueForSentence(effect); // highlight / glow — commit immediately
@@ -24674,11 +24889,25 @@ if (animateSpriteFile) {
     // Keep the File itself (a Blob) — stored natively in IndexedDB, no base64
     // bloat. No FileReader / data URL.
     _animPendingSheetBlob = file;
-    const kind = _animPendingEffect === "page" ? "Scene image" : "Sprite sheet";
-    setStatus(`${kind} "${file.name}"${dimNote} loaded — set frames + FPS, then Save.`);
+    const kind =
+      _animPendingEffect === "page" ? "Scene image"
+        : _animPendingEffect === "plate" ? "Plate image"
+        : "Sprite sheet";
+    setStatus(
+      _animPendingEffect === "plate"
+        ? `${kind} "${file.name}"${dimNote} loaded — add a caption if you like, then Save.`
+        : `${kind} "${file.name}"${dimNote} loaded — set frames + FPS, then Save.`
+    );
   });
 }
 function _animCommitFromInputs() {
+  if (_animPendingEffect === "plate") {
+    _animSavePlateForSentence({
+      blob: _animPendingSheetBlob,
+      caption: animateLabel ? animateLabel.value : "",
+    });
+    return;
+  }
   if (_animPendingEffect === "sprite" || _animPendingEffect === "page") {
     _animSaveCueForSentence(_animPendingEffect, {
       blob: _animPendingSheetBlob,
@@ -39390,6 +39619,8 @@ async function loadClip(id, { autoPlay = false } = {}) {
   // v4.245: reflect the reading-view Push button (shown for GitHub
   // clips; dot when there are unpushed edits).
   if (typeof _updatePushAffordance === "function") _updatePushAffordance();
+  // v4.256: show/hide the 🗺 peek button for this clip's plates.
+  if (typeof _updateMapPeekBtn === "function") _updateMapPeekBtn();
   // v4.212: button now reads "Re-narrate" (overwrites this card).
   if (typeof _updateGenerateLabel === "function") _updateGenerateLabel();
   // v225ep (#632): _currentClipId just changed, so the desktop

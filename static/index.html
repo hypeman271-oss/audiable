@@ -424,6 +424,11 @@
         <button type="button" class="annotate-tag-btn" data-anim-effect="badge" title="Show a labelled badge on the stage">🏷 Badge</button>
         <button type="button" class="annotate-tag-btn" data-anim-effect="sprite" title="Animate a sprite-sheet (hand-drawn frames)">🚶 Sprite</button>
         <button type="button" class="annotate-tag-btn" data-anim-effect="page" title="Full-page scene behind the text (image, or sprite-sheet loop), from this sentence on">🖼 Full page</button>
+        <!-- v4.256: plate = a map/art image shown SEPARATE from the text
+             (its own page in Book view, between paragraphs in Audio view,
+             and on demand under the 🗺 peek button). Saved onto
+             clip.images, not as an animation cue. -->
+        <button type="button" class="annotate-tag-btn" data-anim-effect="plate" title="Map / art plate — shows on its own before this sentence: a full page in Book view, between paragraphs in Audio view, and anytime under the 🗺 button">🗺 Plate</button>
         <!-- v4.166: built-in ambient effects — no art needed, applied in one
              tap; play as a full-bleed scene behind the text from this sentence on. -->
         <button type="button" class="annotate-tag-btn" data-anim-effect="rain" title="Rain falling behind the text, from this sentence on">🌧 Rain</button>
@@ -2603,6 +2608,18 @@
               aria-label="Close book view"
               title="Close book view (Esc)"
             >× Close</button>
+            <!-- v4.256: 🗺 peek — hidden until the chapter has a plate
+                 (clip.images entries with source:"plate"). Opens the
+                 plates overlay so a reader mid-chapter can re-check the
+                 map without losing their page. -->
+            <button
+              id="book-view-map-btn"
+              type="button"
+              class="book-view-nav-btn"
+              aria-label="View this chapter's maps and plates"
+              title="View this chapter's maps &amp; plates"
+              hidden
+            >🗺</button>
             <button
               id="book-view-prev"
               type="button"

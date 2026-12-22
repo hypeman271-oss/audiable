@@ -17280,3 +17280,112 @@ body[data-any-unpushed="1"] #library-trigger::after {
 .phone-menu-item.has-unpushed .phone-menu-icon {
   color: var(--working);
 }
+
+/* ── v4.256: 🗺 plates (maps/art shown separate from the text) ─────────
+   Plate = clip.images {layout:"page", source:"plate"}. Book view gives it
+   its own page via the existing image-page machinery; these rules cover
+   the Audio-view figure, the floating peek button, and the overlay. */
+
+/* Audio view: full-width framed figure between paragraphs. */
+.reading-view .plate-image-wrap {
+  margin: 18px 0;
+  padding: 10px;
+  background: var(--bg-card-2);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  text-align: center;
+}
+.reading-view .plate-image-wrap img.plate-image {
+  display: block;
+  max-width: 100%;
+  margin: 0 auto;
+  border-radius: 8px;
+}
+.reading-view .plate-image-wrap figcaption {
+  margin-top: 8px;
+  font-size: 0.85rem;
+  color: var(--fg-dim);
+  font-style: italic;
+}
+
+/* Floating 🗺 inside the scrolling reading view: sticky so it pins
+   top-right while reading; negative bottom margin keeps it from
+   pushing the first line down. */
+#map-peek-btn {
+  position: sticky;
+  top: 6px;
+  z-index: 7;
+  display: block;
+  margin-left: auto;
+  margin-bottom: -38px;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-card-2);
+  color: var(--fg);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  box-shadow: var(--shadow-drag);
+}
+#map-peek-btn:hover {
+  border-color: var(--accent);
+  background: var(--accent-tint);
+}
+#map-peek-btn[hidden],
+#book-view-map-btn[hidden] {
+  display: none !important; /* nav-btn display rules would beat [hidden] */
+}
+
+/* Peek overlay: full-screen scrim, scrollable, native pinch-zoom on the
+   image. Sits above book-view chrome. */
+#map-peek-overlay {
+  display: none;
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: color-mix(in srgb, var(--bg) 88%, transparent);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+#map-peek-overlay[data-open="1"] { display: block; }
+#map-peek-overlay .map-peek-close {
+  position: absolute;
+  top: calc(10px + env(safe-area-inset-top));
+  right: 14px;
+  z-index: 2;
+  width: 40px;
+  height: 40px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-card);
+  color: var(--fg);
+  font-size: 1.4rem;
+  line-height: 1;
+  cursor: pointer;
+}
+#map-peek-overlay .map-peek-scroll {
+  position: absolute;
+  inset: 0;
+  overflow: auto;
+  touch-action: pinch-zoom;
+  padding: calc(16px + env(safe-area-inset-top)) 16px 24px;
+}
+#map-peek-overlay figure {
+  margin: 0 auto 22px;
+  max-width: 1100px;
+  text-align: center;
+}
+#map-peek-overlay img {
+  max-width: 100%;
+  border-radius: 10px;
+  box-shadow: var(--shadow-drag);
+}
+#map-peek-overlay figcaption {
+  margin-top: 8px;
+  color: var(--fg-dim);
+  font-size: 0.9rem;
+  font-style: italic;
+}
