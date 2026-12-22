@@ -19430,6 +19430,20 @@ function enterReadingView(text, images, highlights, lines) {
         el.classList.add("plate-image");
         const fig = document.createElement("figure");
         fig.className = "plate-image-wrap";
+        // v4.258: tap the plate → full-screen map viewer (zoom + pan).
+        fig.title = "Tap to view full screen";
+        fig.setAttribute("role", "button");
+        fig.tabIndex = 0;
+        const _plate = img;
+        const _openThis = (ev) => {
+          ev.stopPropagation();
+          ev.preventDefault();
+          if (typeof _openMapViewer === "function") _openMapViewer(_plate);
+        };
+        fig.addEventListener("click", _openThis);
+        fig.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter" || ev.key === " ") _openThis(ev);
+        });
         fig.appendChild(el);
         if (img.alt) {
           const cap = document.createElement("figcaption");
@@ -23980,6 +23994,17 @@ function _readerImmerseInit() {
       const _consumerCtx =
         document.body.classList.contains("reader-mode") ||
         document.body.dataset.uiMode === "simple";
+      // v4.258: a 🗺 plate page opens the full-screen map viewer in EVERY
+      // context (author + consumer). Plates are always full-page by design,
+      // so the author inline↔page flip below doesn't apply to them.
+      if (figEl && figEl.dataset.imgRef != null) {
+        const ref = _bookImgRefs[Number(figEl.dataset.imgRef)];
+        if (ref && ref.source === "plate" && typeof _openMapViewer === "function") {
+          e.stopPropagation();
+          _openMapViewer(ref);
+          return;
+        }
+      }
       if (figEl && figEl.dataset.imgRef != null && !_consumerCtx) {
         e.stopPropagation();
         _bookToggleImageLayout(figEl);
@@ -24826,56 +24851,407 @@ function _mountMapPeekBtn() {
   readingView.insertBefore(btn, readingView.firstChild);
 }
 
-function _openMapPeek() {
-  if (!_mapPeekPlates.length) {
+// ── v4.258: full-screen map viewer ─────────────────────────────────────
+// Replaces v4.256's scrolling peek list. What readers expect from every
+// ebook app (Apple Books "goes full-screen", Kindle's image viewer): tap the
+// map → it fills the screen → zoom + pan it. The #1 complaint about maps in
+// ebooks is "too small and can't zoom", and v4.256 only had native pinch on
+// touch — a desktop mouse couldn't zoom at all. One transform-based viewer
+// serves every tier:
+//   touch  — drag to pan, pinch to zoom, double-tap zoom in / back to fit,
+//            single tap hides/shows the chrome; phones get a "turn sideways"
+//            hint for landscape-shaped maps (and refit on rotation).
+//   mouse  — drag to pan, wheel (and trackpad pinch = ctrl+wheel) zooms
+//            around the cursor, double-click toggles, +/−/0/1 keys, arrows
+//            pan when zoomed / flip maps when at fit, Esc closes.
+// Toolbar: − Fit 1:1 + ⤓ (download — the in-book answer to Audible's
+// "accompanying PDF"). ‹ › flip between a chapter's plates.
+// Entry points: the 🗺 buttons (reading view + Book-view nav), tapping a
+// plate figure in the Audio view, tapping a plate page in Book view.
+const _mv = {
+  plates: [], i: 0,
+  s: 1, x: 0, y: 0, fit: 1, w: 0, h: 0, // scale, offset, fit scale, natural size
+  atFit: true,
+  ptrs: new Map(), pinch: null, drag: null,
+  tapAt: 0, tapX: 0, tapY: 0, tapTimer: 0,
+  hintTimer: 0, returnFocus: null,
+};
+// Space kept clear for the title bar / zoom bar when fitting. On short
+// screens (phone landscape — exactly where we send readers for wide maps)
+// the bars would eat a third of the height, so there the map fits the full
+// screen and the bars overlay it (a tap hides them).
+function _mvReserves() {
+  const H = _mvStageSize().H;
+  return H < 500 ? { top: 8, bot: 8 } : { top: 56, bot: 72 };
+}
+
+function _mvEl() { return document.getElementById("map-viewer"); }
+
+function _mvBuild() {
+  let ov = _mvEl();
+  if (ov) return ov;
+  ov = document.createElement("div");
+  ov.id = "map-viewer";
+  ov.setAttribute("role", "dialog");
+  ov.setAttribute("aria-modal", "true");
+  ov.setAttribute("aria-label", "Map viewer");
+  ov.innerHTML =
+    '<div class="mv-stage"><img class="mv-img" alt="" draggable="false"></div>' +
+    '<div class="mv-top">' +
+      '<div class="mv-title"><span class="mv-cap"></span><span class="mv-count"></span></div>' +
+      '<button type="button" class="mv-btn" data-mv="close" aria-label="Close map" title="Close (Esc)">×</button>' +
+    '</div>' +
+    '<button type="button" class="mv-btn mv-nav mv-prev" data-mv="prev" aria-label="Previous map">‹</button>' +
+    '<button type="button" class="mv-btn mv-nav mv-next" data-mv="next" aria-label="Next map">›</button>' +
+    '<div class="mv-hint" hidden>↻ Turn your phone sideways for a bigger map</div>' +
+    '<div class="mv-bar">' +
+      '<button type="button" class="mv-btn" data-mv="out" aria-label="Zoom out" title="Zoom out (−)">−</button>' +
+      '<button type="button" class="mv-btn mv-word" data-mv="fit" title="Fit to screen (0)">Fit</button>' +
+      '<button type="button" class="mv-btn mv-word" data-mv="actual" title="Actual size (1)">1:1</button>' +
+      '<button type="button" class="mv-btn" data-mv="in" aria-label="Zoom in" title="Zoom in (+)">+</button>' +
+      '<button type="button" class="mv-btn" data-mv="download" aria-label="Download map" title="Download this map">⤓</button>' +
+    '</div>';
+  document.body.appendChild(ov);
+
+  ov.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-mv]");
+    if (!b) return;
+    e.stopPropagation();
+    const st = _mvStageSize();
+    const cx = st.W / 2, cy = st.H / 2;
+    switch (b.dataset.mv) {
+      case "close": _closeMapViewer(); break;
+      case "prev": _mvShow(_mv.i - 1); break;
+      case "next": _mvShow(_mv.i + 1); break;
+      case "in": _mvZoomAt(_mv.s * 1.5, cx, cy); break;
+      case "out": _mvZoomAt(_mv.s / 1.5, cx, cy); break;
+      case "fit": _mvFit(); break;
+      case "actual": _mvZoomAt(1, cx, cy); break;
+      case "download": _mvDownload(); break;
+    }
+  });
+
+  const stage = ov.querySelector(".mv-stage");
+  stage.addEventListener("pointerdown", _mvPointerDown);
+  stage.addEventListener("pointermove", _mvPointerMove);
+  stage.addEventListener("pointerup", _mvPointerUp);
+  stage.addEventListener("pointercancel", _mvPointerUp);
+  stage.addEventListener("wheel", _mvWheel, { passive: false });
+  window.addEventListener("resize", () => {
+    if (_mvEl() && _mvEl().dataset.open === "1") _mvRefit();
+  });
+  return ov;
+}
+
+function _mvStageSize() {
+  const ov = _mvEl();
+  return { W: ov ? ov.clientWidth : window.innerWidth, H: ov ? ov.clientHeight : window.innerHeight };
+}
+
+function _mvApply() {
+  const ov = _mvEl();
+  if (!ov) return;
+  const img = ov.querySelector(".mv-img");
+  img.style.transform = `translate(${_mv.x}px, ${_mv.y}px) scale(${_mv.s})`;
+  ov.dataset.zoomed = _mv.s > _mv.fit * 1.01 ? "1" : "0";
+  const out = ov.querySelector('[data-mv="out"]');
+  const inn = ov.querySelector('[data-mv="in"]');
+  if (out) out.disabled = _mv.s <= _mv.fit * 1.001;
+  if (inn) inn.disabled = _mv.s >= _mvMaxScale() * 0.999;
+}
+
+function _mvMaxScale() { return Math.max(_mv.fit * 8, 4); }
+
+// Keep the map on screen: an axis smaller than the stage centers (inside the
+// space between the bars); a larger axis can't be dragged past its edges.
+function _mvClamp() {
+  const { W, H } = _mvStageSize();
+  const sw = _mv.w * _mv.s, sh = _mv.h * _mv.s;
+  if (sw <= W) _mv.x = (W - sw) / 2;
+  else _mv.x = Math.min(0, Math.max(W - sw, _mv.x));
+  const rs = _mvReserves();
+  const availH = H - rs.top - rs.bot;
+  if (sh <= availH) _mv.y = rs.top + (availH - sh) / 2;
+  else if (sh <= H) _mv.y = (H - sh) / 2;
+  else _mv.y = Math.min(0, Math.max(H - sh, _mv.y));
+}
+
+function _mvZoomAt(newS, cx, cy) {
+  if (!_mv.w) return;
+  newS = Math.min(_mvMaxScale(), Math.max(_mv.fit, newS));
+  const k = newS / _mv.s;
+  _mv.x = cx - (cx - _mv.x) * k;
+  _mv.y = cy - (cy - _mv.y) * k;
+  _mv.s = newS;
+  _mv.atFit = newS <= _mv.fit * 1.001;
+  _mvClamp();
+  _mvApply();
+}
+
+function _mvComputeFit() {
+  const { W, H } = _mvStageSize();
+  const availW = Math.max(40, W - 16);
+  const rs = _mvReserves();
+  const availH = Math.max(40, H - rs.top - rs.bot);
+  _mv.fit = Math.min(availW / _mv.w, availH / _mv.h);
+}
+
+function _mvFit() {
+  if (!_mv.w) return;
+  _mvComputeFit();
+  _mv.s = _mv.fit;
+  _mv.atFit = true;
+  _mvClamp();
+  _mvApply();
+}
+
+// Window resize / phone rotation: stay "fit" if we were, else keep the zoom
+// but re-clamp (and never drop below the new fit).
+function _mvRefit() {
+  if (!_mv.w) return;
+  const wasFit = _mv.atFit;
+  _mvComputeFit();
+  if (wasFit || _mv.s < _mv.fit) _mvFit();
+  else { _mvClamp(); _mvApply(); }
+  _mvMaybeHint();
+}
+
+function _mvMaybeHint() {
+  const ov = _mvEl();
+  if (!ov) return;
+  const hint = ov.querySelector(".mv-hint");
+  const phonePortrait = window.innerWidth <= 720 && window.innerHeight > window.innerWidth;
+  const wideMap = _mv.w > _mv.h * 1.15;
+  clearTimeout(_mv.hintTimer);
+  if (phonePortrait && wideMap) {
+    hint.hidden = false;
+    _mv.hintTimer = setTimeout(() => { hint.hidden = true; }, 4000);
+  } else {
+    hint.hidden = true;
+  }
+}
+
+function _mvShow(i) {
+  const ov = _mvEl();
+  if (!ov || !_mv.plates.length) return;
+  const n = _mv.plates.length;
+  _mv.i = ((i % n) + n) % n;
+  const p = _mv.plates[_mv.i];
+  const img = ov.querySelector(".mv-img");
+  ov.querySelector(".mv-cap").textContent = p.alt || "Map";
+  ov.querySelector(".mv-count").textContent = n > 1 ? `${_mv.i + 1} / ${n}` : "";
+  ov.dataset.multi = n > 1 ? "1" : "0";
+  img.alt = p.alt || "Map";
+  _mv.w = 0;
+  img.style.visibility = "hidden";
+  const onReady = () => {
+    _mv.w = img.naturalWidth || 1;
+    _mv.h = img.naturalHeight || 1;
+    img.style.width = _mv.w + "px";
+    img.style.height = _mv.h + "px";
+    _mvFit();
+    img.style.visibility = "";
+    _mvMaybeHint();
+  };
+  img.onload = onReady;
+  img.src = p.url || p.src;
+  if (img.complete && img.naturalWidth) onReady();
+}
+
+function _mvPointerDown(e) {
+  if (e.button != null && e.button > 0) return; // left / touch / pen only
+  e.preventDefault();
+  const stage = e.currentTarget;
+  try { stage.setPointerCapture(e.pointerId); } catch {}
+  _mv.ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, t: Date.now() });
+  if (_mv.ptrs.size === 2) {
+    const [a, b] = [..._mv.ptrs.values()];
+    _mv.pinch = {
+      d: Math.hypot(a.x - b.x, a.y - b.y) || 1,
+      mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2,
+      s: _mv.s, x: _mv.x, y: _mv.y,
+    };
+    _mv.drag = null;
+  } else if (_mv.ptrs.size === 1) {
+    _mv.drag = { x: _mv.x, y: _mv.y, px: e.clientX, py: e.clientY, moved: false };
+    _mvEl().dataset.dragging = "1";
+  }
+}
+
+function _mvPointerMove(e) {
+  const p = _mv.ptrs.get(e.pointerId);
+  if (!p) return;
+  p.x = e.clientX; p.y = e.clientY;
+  if (_mv.pinch && _mv.ptrs.size >= 2) {
+    const [a, b] = [..._mv.ptrs.values()];
+    const d = Math.hypot(a.x - b.x, a.y - b.y) || 1;
+    const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+    const pz = _mv.pinch;
+    const newS = Math.min(_mvMaxScale(), Math.max(_mv.fit, pz.s * (d / pz.d)));
+    const k = newS / pz.s;
+    // Zoom about the starting midpoint AND follow the midpoint as it moves.
+    _mv.x = mx - (pz.mx - pz.x) * k;
+    _mv.y = my - (pz.my - pz.y) * k;
+    _mv.s = newS;
+    _mv.atFit = newS <= _mv.fit * 1.001;
+    _mvClamp();
+    _mvApply();
+  } else if (_mv.drag) {
+    const dx = e.clientX - _mv.drag.px, dy = e.clientY - _mv.drag.py;
+    if (Math.abs(dx) + Math.abs(dy) > 6) _mv.drag.moved = true;
+    _mv.x = _mv.drag.x + dx;
+    _mv.y = _mv.drag.y + dy;
+    _mvClamp();
+    _mvApply();
+  }
+}
+
+function _mvPointerUp(e) {
+  const p = _mv.ptrs.get(e.pointerId);
+  _mv.ptrs.delete(e.pointerId);
+  const ov = _mvEl();
+  if (_mv.ptrs.size < 2) _mv.pinch = null;
+  if (_mv.ptrs.size === 1) {
+    // One finger left after a pinch → continue as a drag from here.
+    const [q] = [..._mv.ptrs.values()];
+    _mv.drag = { x: _mv.x, y: _mv.y, px: q.x, py: q.y, moved: true };
+    return;
+  }
+  if (_mv.ptrs.size > 0) return;
+  const wasDrag = _mv.drag && _mv.drag.moved;
+  _mv.drag = null;
+  if (ov) delete ov.dataset.dragging;
+  if (!p || wasDrag || e.type === "pointercancel") return;
+  const quick = Date.now() - p.t < 350 && Math.hypot(p.x - p.x0, p.y - p.y0) < 10;
+  if (!quick) return;
+  // Tap. A second tap close in time + space = double-tap (zoom toggle);
+  // otherwise, after a short wait, a single tap toggles the chrome.
+  const now = Date.now();
+  const rect = e.currentTarget.getBoundingClientRect();
+  const cx = e.clientX - rect.left, cy = e.clientY - rect.top;
+  if (now - _mv.tapAt < 320 && Math.hypot(e.clientX - _mv.tapX, e.clientY - _mv.tapY) < 30) {
+    clearTimeout(_mv.tapTimer);
+    _mv.tapAt = 0;
+    if (_mv.atFit) _mvZoomAt(_mv.fit * 2.5, cx, cy);
+    else _mvFit();
+    return;
+  }
+  _mv.tapAt = now; _mv.tapX = e.clientX; _mv.tapY = e.clientY;
+  clearTimeout(_mv.tapTimer);
+  _mv.tapTimer = setTimeout(() => {
+    const o = _mvEl();
+    if (o) o.dataset.chrome = o.dataset.chrome === "off" ? "on" : "off";
+  }, 330);
+}
+
+function _mvWheel(e) {
+  e.preventDefault();
+  const unit = e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 400 : 1;
+  const dy = e.deltaY * unit;
+  // ctrl+wheel = trackpad pinch (fine-grained deltas) → zoom harder per px.
+  const factor = Math.exp(-dy * (e.ctrlKey ? 0.01 : 0.0018));
+  const rect = e.currentTarget.getBoundingClientRect();
+  _mvZoomAt(_mv.s * factor, e.clientX - rect.left, e.clientY - rect.top);
+}
+
+// Capture-phase so Book view's own arrow-key page turns never see these
+// while the viewer is up.
+function _mvKeydown(e) {
+  const ov = _mvEl();
+  if (!ov || ov.dataset.open !== "1") return;
+  const st = _mvStageSize();
+  const cx = st.W / 2, cy = st.H / 2;
+  let handled = true;
+  switch (e.key) {
+    case "Escape": _closeMapViewer(); break;
+    case "+": case "=": _mvZoomAt(_mv.s * 1.5, cx, cy); break;
+    case "-": case "_": _mvZoomAt(_mv.s / 1.5, cx, cy); break;
+    case "0": _mvFit(); break;
+    case "1": _mvZoomAt(1, cx, cy); break;
+    case "ArrowLeft": case "ArrowRight": case "ArrowUp": case "ArrowDown": {
+      if (_mv.atFit) {
+        if (e.key === "ArrowLeft") _mvShow(_mv.i - 1);
+        else if (e.key === "ArrowRight") _mvShow(_mv.i + 1);
+        break;
+      }
+      const step = 80;
+      if (e.key === "ArrowLeft") _mv.x += step;
+      if (e.key === "ArrowRight") _mv.x -= step;
+      if (e.key === "ArrowUp") _mv.y += step;
+      if (e.key === "ArrowDown") _mv.y -= step;
+      _mvClamp(); _mvApply();
+      break;
+    }
+    case "Tab": handled = false; break; // keep focus moving among the buttons
+    default: handled = false;
+  }
+  if (handled) { e.preventDefault(); e.stopPropagation(); }
+}
+
+async function _mvDownload() {
+  const p = _mv.plates[_mv.i];
+  if (!p) return;
+  try {
+    const blob = await (await fetch(p.url || p.src)).blob();
+    const ext = (blob.type.split("/")[1] || "png").replace("jpeg", "jpg").replace(/\+.*/, "");
+    const safe = (p.alt || "map").replace(/[^a-z0-9\-_. ]/gi, "").trim()
+      .replace(/\s+/g, "-").slice(0, 60) || "map";
+    const a = document.createElement("a");
+    const url = URL.createObjectURL(blob);
+    a.href = url;
+    a.download = `${safe}.${ext}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  } catch (e) {
+    console.warn("[map-viewer] download failed:", e);
+    setStatus("Couldn't download the map — see console.", true);
+  }
+}
+
+// Open the viewer. `start` = a plate object (or its src) to open on; omitted
+// → the chapter's first plate. A plate not in the cached list (e.g. Book view
+// built from a fresher source) is opened on its own.
+function _openMapViewer(start) {
+  let plates = _mapPeekPlates.slice();
+  let idx = 0;
+  if (start) {
+    const src = typeof start === "string" ? start : (start.url || start.src);
+    const at = plates.findIndex((p) => p === start || (p.url || p.src) === src);
+    if (at >= 0) idx = at;
+    else if (src) { plates = [typeof start === "string" ? { src } : start]; idx = 0; }
+  }
+  if (!plates.length) {
     setStatus("No plates in this chapter yet — 🎬 Animate → 🗺 Plate adds one.");
     return;
   }
-  let ov = document.getElementById("map-peek-overlay");
-  if (!ov) {
-    ov = document.createElement("div");
-    ov.id = "map-peek-overlay";
-    ov.innerHTML =
-      '<button type="button" class="map-peek-close" aria-label="Close">×</button>' +
-      '<div class="map-peek-scroll"></div>';
-    ov.addEventListener("click", (e) => {
-      // Tap the scrim or × to dismiss; taps on the image itself don't
-      // close (the reader may be mid pinch-zoom).
-      if (e.target === ov || e.target.closest(".map-peek-close") ||
-          e.target.classList.contains("map-peek-scroll")) {
-        _closeMapPeek();
-      }
-    });
-    document.body.appendChild(ov);
-  }
-  const wrap = ov.querySelector(".map-peek-scroll");
-  wrap.innerHTML = "";
-  for (const im of _mapPeekPlates) {
-    const fig = document.createElement("figure");
-    const img = document.createElement("img");
-    img.src = im.url || im.src;
-    img.alt = im.alt || "";
-    img.decoding = "async";
-    fig.appendChild(img);
-    if (im.alt) {
-      const cap = document.createElement("figcaption");
-      cap.textContent = im.alt;
-      fig.appendChild(cap);
-    }
-    wrap.appendChild(fig);
-  }
+  const ov = _mvBuild();
+  _mv.plates = plates;
+  _mv.returnFocus = document.activeElement;
   ov.dataset.open = "1";
-  document.addEventListener("keydown", _mapPeekEscClose);
+  ov.dataset.chrome = "on";
+  document.body.classList.add("map-viewer-open");
+  document.addEventListener("keydown", _mvKeydown, true);
+  _mvShow(idx);
+  const closeBtn = ov.querySelector('[data-mv="close"]');
+  try { closeBtn && closeBtn.focus({ preventScroll: true }); } catch {}
+  _dlog("map-viewer", "open", { count: plates.length, idx });
 }
+// v4.256 name kept for existing callers.
+const _openMapPeek = _openMapViewer;
 
-function _closeMapPeek() {
-  const ov = document.getElementById("map-peek-overlay");
+function _closeMapViewer() {
+  const ov = _mvEl();
   if (ov) delete ov.dataset.open;
-  document.removeEventListener("keydown", _mapPeekEscClose);
-}
-
-function _mapPeekEscClose(e) {
-  if (e.key === "Escape") _closeMapPeek();
+  document.body.classList.remove("map-viewer-open");
+  document.removeEventListener("keydown", _mvKeydown, true);
+  clearTimeout(_mv.tapTimer);
+  clearTimeout(_mv.hintTimer);
+  _mv.ptrs.clear(); _mv.pinch = null; _mv.drag = null;
+  const rf = _mv.returnFocus;
+  _mv.returnFocus = null;
+  try { if (rf && rf.focus) rf.focus({ preventScroll: true }); } catch {}
 }
 
 // Book-view nav pill's 🗺 (static markup, hidden until plates exist).
@@ -24884,7 +25260,7 @@ function _mapPeekEscClose(e) {
   if (navMapBtn) {
     navMapBtn.addEventListener("click", (e) => {
       e.stopPropagation();
-      _openMapPeek();
+      _openMapViewer();
     });
   }
 }
