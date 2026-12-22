@@ -1355,6 +1355,31 @@ async function _openAsEbook() {
     }
   }
 
+  // v4.257: a chapter is already loaded and the text box still holds ITS
+  // text → the author means "read this as a book", not "save a copy".
+  // Before, this fell through and minted a fresh kind:"ebook" clip from the
+  // textarea — and that copy carried none of the loaded chapter's images
+  // (baseImages below come from the IMPORT staging, empty once a clip is
+  // loaded). Reported: a 🗺 plate added to chapter 3 "wasn't in Book view on
+  // desktop" because Open as ebook had opened an image-less duplicate.
+  // Book view of the loaded clip is exactly what they wanted — open that.
+  if (_currentClipId != null) {
+    try {
+      const cur = await getClip(_currentClipId);
+      if (cur && !cur.deleted && (cur.text || "").trim() === text) {
+        _dlog("ebook", "_openAsEbook → loaded clip's Book view (no copy)", {
+          clipId: cur.id, kind: cur.kind || null,
+          images: Array.isArray(cur.images) ? cur.images.length : 0,
+        });
+        if (typeof enterBookView === "function") await enterBookView();
+        setStatus("📖 Book view.");
+        return;
+      }
+    } catch (e) {
+      console.warn("[ebook] loaded-clip check failed:", e);
+    }
+  }
+
   // v225g8 (#697): dedup. User reported their library filling up
   // with copies of the same EPUB — clicking "Read as ebook" every
   // time they re-imported (or re-tapped trying to make navigation
@@ -24633,6 +24658,63 @@ async function _animRemoveCueForSentence() {
 // clip.text — GitHub pushes round-trip untouched. The 🗺 peek button
 // (floating over the reading view + in the book-view nav pill) reopens
 // every plate on demand, solving the audiobook two-app map problem.
+// v4.257: re-encode a big plate as WebP (keeps transparency, unlike JPEG —
+// maps are often PNGs with clear margins). Only kicks in past ~1.5 MB and
+// only keeps the result when it's actually smaller; Safari can't ENCODE
+// webp (toBlob silently hands back PNG) → we keep the original there.
+const PLATE_COMPACT_MIN_BYTES = 1.5 * 1024 * 1024;
+async function _plateCompactBlob(blob) {
+  if (!(blob instanceof Blob) || blob.size < PLATE_COMPACT_MIN_BYTES) return blob;
+  let bmp;
+  try {
+    bmp = await createImageBitmap(blob);
+    const cv = document.createElement("canvas");
+    cv.width = bmp.width;
+    cv.height = bmp.height;
+    cv.getContext("2d").drawImage(bmp, 0, 0);
+    const out = await new Promise((res) => cv.toBlob((b) => res(b), "image/webp", 0.9));
+    return out && out.type === "image/webp" && out.size < blob.size ? out : blob;
+  } catch {
+    return blob;
+  } finally {
+    if (bmp && bmp.close) bmp.close();
+  }
+}
+
+// v4.257: plates saved by v4.256 were stored raw (a 7.5 MB PNG data URL was
+// seen in the wild). Shrink them once, lazily, when their clip loads. Single-
+// flight per clip; a plate that doesn't get smaller is left untouched (so
+// this settles after one pass and never loops).
+const _plateShrinkDone = new Set();
+async function _plateShrinkLegacy(clip) {
+  if (!clip || clip.id == null || _plateShrinkDone.has(clip.id)) return;
+  _plateShrinkDone.add(clip.id);
+  const big = (clip.images || []).filter(
+    (im) => im && im.source === "plate" && typeof im.src === "string" &&
+      im.src.startsWith("data:") && im.src.length > PLATE_COMPACT_MIN_BYTES * 1.4
+  );
+  if (!big.length) return;
+  const swaps = new Map(); // old src → new src
+  for (const im of big) {
+    try {
+      const blob = await (await fetch(im.src)).blob();
+      const out = await _plateCompactBlob(await _animDownscaleImageBlob(blob));
+      if (out === blob) continue;
+      const url = "data:" + out.type + ";base64," + (await _blobToBase64(out));
+      if (url.length < im.src.length) swaps.set(im.src, url);
+    } catch (e) {
+      console.warn("[plate] legacy shrink failed:", e);
+    }
+  }
+  if (!swaps.size) return;
+  await _mutateClipAtomic(clip.id, (c) => {
+    for (const im of c.images || []) {
+      if (im && swaps.has(im.src)) im.src = swaps.get(im.src);
+    }
+  });
+  _dlog("plate", "legacy plates shrunk", { clipId: clip.id, count: swaps.size });
+}
+
 async function _animSavePlateForSentence(opts) {
   opts = opts || {};
   const idx = _animSentenceIdx;
@@ -24644,8 +24726,13 @@ async function _animSavePlateForSentence(opts) {
     setStatus("Pick an image first.", true);
     return; // keep the palette open so the author can choose a file
   }
-  // Same downscale guard as scenes so a huge map can't blank on phones.
-  const storeBlob = await _animDownscaleImageBlob(opts.blob);
+  // Same downscale guard as scenes so a huge map can't blank on phones,
+  // then v4.257 compaction: the plate rides INSIDE clip.images as a data
+  // URL, so every sync push of the clip carries it — a 5.6 MB PNG map
+  // became a 7.5 MB payload on each push.
+  const storeBlob = await _plateCompactBlob(
+    await _animDownscaleImageBlob(opts.blob)
+  );
   let dataUrl;
   try {
     dataUrl =
@@ -39621,6 +39708,10 @@ async function loadClip(id, { autoPlay = false } = {}) {
   if (typeof _updatePushAffordance === "function") _updatePushAffordance();
   // v4.256: show/hide the 🗺 peek button for this clip's plates.
   if (typeof _updateMapPeekBtn === "function") _updateMapPeekBtn();
+  // v4.257: one-time shrink of oversized v4.256 plates (background, no await).
+  if (typeof _plateShrinkLegacy === "function") {
+    _plateShrinkLegacy(clip).catch((e) => console.warn("[plate] shrink:", e));
+  }
   // v4.212: button now reads "Re-narrate" (overwrites this card).
   if (typeof _updateGenerateLabel === "function") _updateGenerateLabel();
   // v225ep (#632): _currentClipId just changed, so the desktop
