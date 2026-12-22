@@ -17512,6 +17512,13 @@ body.map-viewer-open { overflow: hidden; }
   pointer-events: none;
 }
 
+/* v4.259: ⟳ turn-the-map button — phones only (desktop windows are wide). */
+#map-viewer .mv-rot { display: none; }
+#map-viewer .mv-rot[aria-pressed="true"] { background-color: var(--accent-tint); color: var(--accent); }
+@media (max-width: 720px), (max-height: 500px) and (pointer: coarse) {
+  #map-viewer .mv-rot { display: inline-block; } /* incl. phone landscape */
+}
+
 @media (max-width: 720px) {
   #map-viewer .mv-btn { min-width: 44px; height: 44px; } /* touch targets */
   #map-viewer .mv-nav { width: 38px; height: 56px; }

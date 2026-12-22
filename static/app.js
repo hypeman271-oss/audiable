@@ -24875,7 +24875,14 @@ const _mv = {
   ptrs: new Map(), pinch: null, drag: null,
   tapAt: 0, tapX: 0, tapY: 0, tapTimer: 0,
   hintTimer: 0, returnFocus: null,
+  // v4.259: ⟳ turns the map 90° inside the viewer, and the installed PWA's
+  // portrait lock is lifted while the viewer is open (orientLocked = we
+  // hold a lock("any") to release on close).
+  rot: false, orientLocked: false, settleTimers: [],
 };
+// Effective (on-screen) size of the map in unscaled px — swapped when ⟳'d.
+function _mvEW() { return _mv.rot ? _mv.h : _mv.w; }
+function _mvEH() { return _mv.rot ? _mv.w : _mv.h; }
 // Space kept clear for the title bar / zoom bar when fitting. On short
 // screens (phone landscape — exactly where we send readers for wide maps)
 // the bars would eat a third of the height, so there the map fits the full
@@ -24903,12 +24910,13 @@ function _mvBuild() {
     '</div>' +
     '<button type="button" class="mv-btn mv-nav mv-prev" data-mv="prev" aria-label="Previous map">‹</button>' +
     '<button type="button" class="mv-btn mv-nav mv-next" data-mv="next" aria-label="Next map">›</button>' +
-    '<div class="mv-hint" hidden>↻ Turn your phone sideways for a bigger map</div>' +
+    '<div class="mv-hint" hidden>Turn your phone sideways — or tap ⟳ — for a bigger map</div>' +
     '<div class="mv-bar">' +
       '<button type="button" class="mv-btn" data-mv="out" aria-label="Zoom out" title="Zoom out (−)">−</button>' +
       '<button type="button" class="mv-btn mv-word" data-mv="fit" title="Fit to screen (0)">Fit</button>' +
       '<button type="button" class="mv-btn mv-word" data-mv="actual" title="Actual size (1)">1:1</button>' +
       '<button type="button" class="mv-btn" data-mv="in" aria-label="Zoom in" title="Zoom in (+)">+</button>' +
+      '<button type="button" class="mv-btn mv-rot" data-mv="rotate" aria-label="Turn the map sideways" title="Turn the map sideways">⟳</button>' +
       '<button type="button" class="mv-btn" data-mv="download" aria-label="Download map" title="Download this map">⤓</button>' +
     '</div>';
   document.body.appendChild(ov);
@@ -24928,6 +24936,12 @@ function _mvBuild() {
       case "fit": _mvFit(); break;
       case "actual": _mvZoomAt(1, cx, cy); break;
       case "download": _mvDownload(); break;
+      case "rotate":
+        _mv.rot = !_mv.rot;
+        b.setAttribute("aria-pressed", _mv.rot ? "true" : "false");
+        _mvFit();
+        _mvMaybeHint();
+        break;
     }
   });
 
@@ -24937,9 +24951,20 @@ function _mvBuild() {
   stage.addEventListener("pointerup", _mvPointerUp);
   stage.addEventListener("pointercancel", _mvPointerUp);
   stage.addEventListener("wheel", _mvWheel, { passive: false });
-  window.addEventListener("resize", () => {
-    if (_mvEl() && _mvEl().dataset.open === "1") _mvRefit();
-  });
+  // v4.259: rotation refit. Android (Chrome + WebView) can fire `resize` /
+  // `orientationchange` BEFORE the new viewport size is laid out, so a single
+  // refit measured the old portrait box and the map never grew. Listen to
+  // every rotation signal and re-measure again once the size has settled.
+  const onViewportChange = () => {
+    if (!(_mvEl() && _mvEl().dataset.open === "1")) return;
+    _mvRefit();
+    for (const t of _mv.settleTimers) clearTimeout(t);
+    _mv.settleTimers = [150, 400, 800].map((ms) => setTimeout(_mvRefit, ms));
+  };
+  window.addEventListener("resize", onViewportChange);
+  window.addEventListener("orientationchange", onViewportChange);
+  try { screen.orientation && screen.orientation.addEventListener("change", onViewportChange); } catch {}
+  try { window.visualViewport && window.visualViewport.addEventListener("resize", onViewportChange); } catch {}
   return ov;
 }
 
@@ -24952,7 +24977,11 @@ function _mvApply() {
   const ov = _mvEl();
   if (!ov) return;
   const img = ov.querySelector(".mv-img");
-  img.style.transform = `translate(${_mv.x}px, ${_mv.y}px) scale(${_mv.s})`;
+  // ⟳: rotate 90° about the corner, then shift right by the image height so
+  // the turned box sits at [0,h]×[0,w] — clamp/fit treat it as an h×w map.
+  img.style.transform =
+    `translate(${_mv.x}px, ${_mv.y}px) scale(${_mv.s})` +
+    (_mv.rot ? ` translate(${_mv.h}px, 0) rotate(90deg)` : "");
   ov.dataset.zoomed = _mv.s > _mv.fit * 1.01 ? "1" : "0";
   const out = ov.querySelector('[data-mv="out"]');
   const inn = ov.querySelector('[data-mv="in"]');
@@ -24966,7 +24995,7 @@ function _mvMaxScale() { return Math.max(_mv.fit * 8, 4); }
 // space between the bars); a larger axis can't be dragged past its edges.
 function _mvClamp() {
   const { W, H } = _mvStageSize();
-  const sw = _mv.w * _mv.s, sh = _mv.h * _mv.s;
+  const sw = _mvEW() * _mv.s, sh = _mvEH() * _mv.s;
   if (sw <= W) _mv.x = (W - sw) / 2;
   else _mv.x = Math.min(0, Math.max(W - sw, _mv.x));
   const rs = _mvReserves();
@@ -24993,7 +25022,7 @@ function _mvComputeFit() {
   const availW = Math.max(40, W - 16);
   const rs = _mvReserves();
   const availH = Math.max(40, H - rs.top - rs.bot);
-  _mv.fit = Math.min(availW / _mv.w, availH / _mv.h);
+  _mv.fit = Math.min(availW / _mvEW(), availH / _mvEH());
 }
 
 function _mvFit() {
@@ -25021,7 +25050,7 @@ function _mvMaybeHint() {
   if (!ov) return;
   const hint = ov.querySelector(".mv-hint");
   const phonePortrait = window.innerWidth <= 720 && window.innerHeight > window.innerWidth;
-  const wideMap = _mv.w > _mv.h * 1.15;
+  const wideMap = _mvEW() > _mvEH() * 1.15; // as currently shown (⟳-aware)
   clearTimeout(_mv.hintTimer);
   if (phonePortrait && wideMap) {
     hint.hidden = false;
@@ -25043,6 +25072,9 @@ function _mvShow(i) {
   ov.dataset.multi = n > 1 ? "1" : "0";
   img.alt = p.alt || "Map";
   _mv.w = 0;
+  _mv.rot = false; // each map starts upright (its own shape decides)
+  const rb = ov.querySelector('[data-mv="rotate"]');
+  if (rb) rb.setAttribute("aria-pressed", "false");
   img.style.visibility = "hidden";
   const onReady = () => {
     _mv.w = img.naturalWidth || 1;
@@ -25236,7 +25268,42 @@ function _openMapViewer(start) {
   _mvShow(idx);
   const closeBtn = ov.querySelector('[data-mv="close"]');
   try { closeBtn && closeBtn.focus({ preventScroll: true }); } catch {}
+  _mvUnlockOrientation();
   _dlog("map-viewer", "open", { count: plates.length, idx });
+}
+
+// v4.259: the installed PWA is locked portrait (manifest.webmanifest
+// "orientation": "portrait"), so turning the phone never rotated the app and
+// the map never got a landscape screen to fit — the reported "landscape
+// doesn't change the fit". While the viewer is open, ask for a free rotation;
+// release on close (unlock() → back to the manifest's portrait). Browsers
+// that refuse (a plain tab needs fullscreen; iOS has no lock API) just reject
+// — the ⟳ button covers them.
+function _mvUnlockOrientation() {
+  // Phones only (portrait OR already landscape — short side ≤ 500).
+  if (Math.min(window.innerWidth, window.innerHeight) > 500) return;
+  try {
+    const so = screen.orientation;
+    if (!so || typeof so.lock !== "function") return;
+    so.lock("any").then(
+      () => {
+        // Closed before the lock landed → release right away.
+        if (!(_mvEl() && _mvEl().dataset.open === "1")) {
+          try { so.unlock(); } catch {}
+          return;
+        }
+        _mv.orientLocked = true;
+        _dlog("map-viewer", "orientation unlocked");
+      },
+      (e) => { _dlog("map-viewer", "orientation lock refused", { err: String(e && e.name || e) }); }
+    );
+  } catch {}
+}
+
+function _mvRestoreOrientation() {
+  if (!_mv.orientLocked) return;
+  _mv.orientLocked = false;
+  try { screen.orientation.unlock(); } catch {}
 }
 // v4.256 name kept for existing callers.
 const _openMapPeek = _openMapViewer;
@@ -25248,7 +25315,10 @@ function _closeMapViewer() {
   document.removeEventListener("keydown", _mvKeydown, true);
   clearTimeout(_mv.tapTimer);
   clearTimeout(_mv.hintTimer);
+  for (const t of _mv.settleTimers) clearTimeout(t);
+  _mv.settleTimers = [];
   _mv.ptrs.clear(); _mv.pinch = null; _mv.drag = null;
+  _mvRestoreOrientation();
   const rf = _mv.returnFocus;
   _mv.returnFocus = null;
   try { if (rf && rf.focus) rf.focus({ preventScroll: true }); } catch {}
