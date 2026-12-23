@@ -23474,6 +23474,15 @@ function _showAnimatePalette(idx, text) {
     if (existingSprite) {
       animateHint.textContent =
         "Editing sprite — change Frames / FPS (or 🚶 to replace the image), then Save.";
+    } else if (
+      // v4.260: say so when the sentence already carries a plate, so the
+      // author knows 🗺 Plate swaps it rather than adding a second one.
+      (Array.isArray(_mapPeekPlates) ? _mapPeekPlates : []).some(
+        (p) => p && p.sentence_index === idx
+      )
+    ) {
+      animateHint.textContent =
+        "This sentence has a 🗺 plate — 🗺 Plate replaces it. To remove it, tap the plate and use 🗑.";
     } else {
       const snippet = (text || "").trim().slice(0, 60);
       animateHint.textContent = snippet
@@ -24755,14 +24764,9 @@ async function _animSavePlateForSentence(opts) {
   // then v4.257 compaction: the plate rides INSIDE clip.images as a data
   // URL, so every sync push of the clip carries it — a 5.6 MB PNG map
   // became a 7.5 MB payload on each push.
-  const storeBlob = await _plateCompactBlob(
-    await _animDownscaleImageBlob(opts.blob)
-  );
   let dataUrl;
   try {
-    dataUrl =
-      "data:" + (storeBlob.type || "image/png") + ";base64," +
-      (await _blobToBase64(storeBlob));
+    dataUrl = await _plateEncodeBlob(opts.blob);
   } catch (e) {
     setStatus("Couldn't read the image — see console.", true);
     console.warn("[plate] encode failed:", e);
@@ -24770,8 +24774,21 @@ async function _animSavePlateForSentence(opts) {
   }
   const caption = (opts.caption || "").trim();
   const clipId = _currentClipId;
+  // v4.260: one plate per sentence — saving on a sentence that already has
+  // one REPLACES it (image + caption) instead of stacking a second page.
+  let replaced = false;
   await _mutateClipAtomic(clipId, (c) => {
     if (!Array.isArray(c.images)) c.images = [];
+    const prev = c.images.find(
+      (x) => x && x.source === "plate" && x.sentence_index === idx
+    );
+    if (prev) {
+      prev.src = dataUrl;
+      delete prev.url;
+      prev.alt = caption || prev.alt || "";
+      replaced = true;
+      return;
+    }
     c.images.push({
       sentence_index: idx, // renders immediately BEFORE this sentence
       src: dataUrl,
@@ -24780,27 +24797,14 @@ async function _animSavePlateForSentence(opts) {
       source: "plate", // Audio-view framed figure + 🗺 peek filter
     });
   });
-  // Rebuild the reading view so the plate shows now, preserving the
-  // reader's place (same capture/restore as the cut path).
-  const scrollEl = document.scrollingElement || document.documentElement;
-  const pageScroll = scrollEl ? scrollEl.scrollTop : 0;
-  const rvScroll = readingView ? readingView.scrollTop : 0;
-  const fresh = await getClip(clipId);
-  enterReadingView(
-    fresh.text || "",
-    fresh.images || [],
-    Array.isArray(_readingViewHighlights) ? _readingViewHighlights : [],
-    fresh.lines
-  );
-  if (scrollEl) scrollEl.scrollTop = pageScroll;
-  if (readingView) readingView.scrollTop = rvScroll;
-  try { if (typeof _applyAnnotationMarkers === "function") _applyAnnotationMarkers(fresh); } catch {}
-  try { if (typeof _animLoadCues === "function") _animLoadCues(fresh); } catch {}
-  // Best-effort sync push so the plate travels cross-device right away
-  // (mirrors _bookPersistImages).
-  try { if (typeof _syncPushClip === "function") await _syncPushClip(fresh); } catch {}
-  _updateMapPeekBtn(fresh);
+  // Rebuild the reading view so the plate shows now (preserving the
+  // reader's place), push it cross-device, refresh the 🗺 button.
+  await _plateRefreshViews(clipId);
   _hideAnimatePalette();
+  if (replaced) {
+    setStatus(`🗺 Plate before sentence ${idx + 1} replaced.`);
+    return;
+  }
   setStatus(
     `🗺 Plate added before sentence ${idx + 1} — its own page in Book view; tap 🗺 anytime to view.`
   );
@@ -24810,6 +24814,125 @@ function _clipPlates(clip) {
   return (clip && Array.isArray(clip.images) ? clip.images : []).filter(
     (im) => im && (im.url || im.src) && im.source === "plate"
   );
+}
+
+// ── v4.260: replace / remove a plate ──────────────────────────────────────
+// v4.256 shipped plates add-only: the 🎬 palette's ✕ Remove clears animation
+// CUES (clip.animationCues), never clip.images, so an author who added the
+// wrong picture had no way back (user report). The edit lives on the
+// full-screen viewer — tapping the plate is where an author already looks —
+// and a 🗺 Plate saved on a sentence that already has one now replaces it.
+// Plates never touch clip.text, so no gitRef.dirty (the push affordance is
+// about text); the clip sync push carries the change cross-device.
+
+// Author contexts only — never the share-link reader or Simple mode (the free
+// consumer reader), where the viewer is read-only.
+function _plateCanEdit() {
+  return (
+    _currentClipId != null &&
+    !document.body.classList.contains("reader-mode") &&
+    document.body.dataset.uiMode !== "simple" &&
+    !_publishedBookToken
+  );
+}
+
+// Same entry = same src + sentence_index (a plate has no id; src is the
+// image itself, so it's unique in practice).
+function _plateSame(a, b) {
+  return (
+    !!a && !!b && (a.url || a.src) === (b.url || b.src) &&
+    (a.sentence_index ?? null) === (b.sentence_index ?? null)
+  );
+}
+
+// Rebuild the reading view (and, through enterReadingView's wasInBookView
+// branch, the Book view) after clip.images changed, keeping the reader's
+// place; then push + refresh the 🗺 button. Shared by add / replace / remove.
+async function _plateRefreshViews(clipId) {
+  const scrollEl = document.scrollingElement || document.documentElement;
+  const pageScroll = scrollEl ? scrollEl.scrollTop : 0;
+  const rvScroll = readingView ? readingView.scrollTop : 0;
+  const fresh = await getClip(clipId);
+  if (!fresh) return null;
+  if (clipId === _currentClipId) {
+    enterReadingView(
+      fresh.text || "",
+      fresh.images || [],
+      Array.isArray(_readingViewHighlights) ? _readingViewHighlights : [],
+      fresh.lines
+    );
+    if (scrollEl) scrollEl.scrollTop = pageScroll;
+    if (readingView) readingView.scrollTop = rvScroll;
+    try { if (typeof _applyAnnotationMarkers === "function") _applyAnnotationMarkers(fresh); } catch {}
+    try { if (typeof _animLoadCues === "function") _animLoadCues(fresh); } catch {}
+    _updateMapPeekBtn(fresh);
+  }
+  try { if (typeof _syncPushClip === "function") await _syncPushClip(fresh); } catch {}
+  return fresh;
+}
+
+async function _plateEncodeBlob(blob) {
+  const storeBlob = await _plateCompactBlob(await _animDownscaleImageBlob(blob));
+  return (
+    "data:" + (storeBlob.type || "image/png") + ";base64," +
+    (await _blobToBase64(storeBlob))
+  );
+}
+
+// Swap a plate's image in place — keeps its position + caption.
+async function _plateReplace(plate, file) {
+  const clipId = _currentClipId;
+  if (clipId == null || !plate || !file) return null;
+  let dataUrl;
+  try {
+    dataUrl = await _plateEncodeBlob(file);
+  } catch (e) {
+    setStatus("Couldn't read that image — try a PNG or JPG.", true);
+    console.warn("[plate] replace encode failed:", e);
+    return null;
+  }
+  let hit = false;
+  await _mutateClipAtomic(clipId, (c) => {
+    const im = (c.images || []).find((x) => x && x.source === "plate" && _plateSame(x, plate));
+    if (im) {
+      im.src = dataUrl;
+      delete im.url;
+      hit = true;
+    }
+  });
+  if (!hit) {
+    setStatus("Couldn't find that plate in this chapter — reload and try again.", true);
+    _dlog("plate", "replace miss", { clipId, sentence_index: plate.sentence_index });
+    return null;
+  }
+  await _plateRefreshViews(clipId);
+  _dlog("plate", "replaced", { clipId, sentence_index: plate.sentence_index, bytes: dataUrl.length });
+  setStatus("🗺 Plate image replaced.");
+  return dataUrl;
+}
+
+async function _plateRemove(plate) {
+  const clipId = _currentClipId;
+  if (clipId == null || !plate) return false;
+  const label = plate.alt ? `"${plate.alt}"` : "this plate";
+  if (!window.confirm(`Remove ${label} from the chapter?`)) return false;
+  let hit = false;
+  await _mutateClipAtomic(clipId, (c) => {
+    const at = (c.images || []).findIndex((x) => x && x.source === "plate" && _plateSame(x, plate));
+    if (at >= 0) {
+      c.images.splice(at, 1);
+      hit = true;
+    }
+  });
+  if (!hit) {
+    setStatus("Couldn't find that plate in this chapter — reload and try again.", true);
+    _dlog("plate", "remove miss", { clipId, sentence_index: plate.sentence_index });
+    return false;
+  }
+  await _plateRefreshViews(clipId);
+  _dlog("plate", "removed", { clipId, sentence_index: plate.sentence_index });
+  setStatus("🗺 Plate removed.");
+  return true;
 }
 
 // Cache of the loaded clip's plates so the peek open doesn't hit IDB.
@@ -24906,6 +25029,10 @@ function _mvBuild() {
     '<div class="mv-stage"><img class="mv-img" alt="" draggable="false"></div>' +
     '<div class="mv-top">' +
       '<div class="mv-title"><span class="mv-cap"></span><span class="mv-count"></span></div>' +
+      // v4.260: author-only edit buttons (shown via data-can-edit).
+      '<button type="button" class="mv-btn mv-edit" data-mv="replace" aria-label="Replace this image" title="Replace this image">⇄</button>' +
+      '<button type="button" class="mv-btn mv-edit" data-mv="remove" aria-label="Remove this plate from the chapter" title="Remove this plate from the chapter">🗑</button>' +
+      '<input type="file" class="mv-file" accept="image/*" hidden>' +
       '<button type="button" class="mv-btn" data-mv="close" aria-label="Close map" title="Close (Esc)">×</button>' +
     '</div>' +
     '<button type="button" class="mv-btn mv-nav mv-prev" data-mv="prev" aria-label="Previous map">‹</button>' +
@@ -24936,6 +25063,12 @@ function _mvBuild() {
       case "fit": _mvFit(); break;
       case "actual": _mvZoomAt(1, cx, cy); break;
       case "download": _mvDownload(); break;
+      case "replace": {
+        const fi = ov.querySelector(".mv-file");
+        if (fi) { fi.value = ""; fi.click(); }
+        break;
+      }
+      case "remove": _mvRemoveCurrent(); break;
       case "rotate":
         _mv.rot = !_mv.rot;
         b.setAttribute("aria-pressed", _mv.rot ? "true" : "false");
@@ -24944,6 +25077,26 @@ function _mvBuild() {
         break;
     }
   });
+
+  // v4.260: ⇄ Replace — the picked file swaps the plate's image in place.
+  const fileIn = ov.querySelector(".mv-file");
+  if (fileIn) {
+    fileIn.addEventListener("change", async () => {
+      const file = fileIn.files && fileIn.files[0];
+      fileIn.value = "";
+      if (!file) return;
+      if (!file.type || !file.type.startsWith("image/")) {
+        setStatus(`"${file.name}" isn't an image — choose a PNG or JPG.`, true);
+        return;
+      }
+      const plate = _mv.plates[_mv.i];
+      const src = await _plateReplace(plate, file);
+      if (!src || !_mvEl() || _mvEl().dataset.open !== "1") return;
+      // Show the new picture; the list now mirrors the refreshed clip.
+      _mv.plates[_mv.i] = Object.assign({}, plate, { src });
+      _mvShow(_mv.i);
+    });
+  }
 
   const stage = ov.querySelector(".mv-stage");
   stage.addEventListener("pointerdown", _mvPointerDown);
@@ -25245,6 +25398,21 @@ async function _mvDownload() {
 // Open the viewer. `start` = a plate object (or its src) to open on; omitted
 // → the chapter's first plate. A plate not in the cached list (e.g. Book view
 // built from a fresher source) is opened on its own.
+// v4.260: 🗑 — remove the plate on screen; close if it was the last one.
+async function _mvRemoveCurrent() {
+  const plate = _mv.plates[_mv.i];
+  if (!plate) return;
+  const ok = await _plateRemove(plate);
+  const ov = _mvEl();
+  if (!ok || !ov || ov.dataset.open !== "1") return;
+  _mv.plates.splice(_mv.i, 1);
+  if (!_mv.plates.length) {
+    _closeMapViewer();
+    return;
+  }
+  _mvShow(Math.min(_mv.i, _mv.plates.length - 1));
+}
+
 function _openMapViewer(start) {
   let plates = _mapPeekPlates.slice();
   let idx = 0;
@@ -25263,6 +25431,10 @@ function _openMapViewer(start) {
   _mv.returnFocus = document.activeElement;
   ov.dataset.open = "1";
   ov.dataset.chrome = "on";
+  // v4.260: ⇄ / 🗑 only for an author, and only for this chapter's own
+  // plates (a single plate passed in from elsewhere isn't ours to edit).
+  ov.dataset.canEdit =
+    _plateCanEdit() && plates.every((p) => _mapPeekPlates.includes(p)) ? "1" : "0";
   document.body.classList.add("map-viewer-open");
   document.addEventListener("keydown", _mvKeydown, true);
   _mvShow(idx);

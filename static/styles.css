@@ -17513,6 +17513,9 @@ body.map-viewer-open { overflow: hidden; }
 }
 
 /* v4.259: ⟳ turn-the-map button — phones only (desktop windows are wide). */
+/* v4.260: ⇄ replace / 🗑 remove — author contexts only (JS sets data-can-edit). */
+#map-viewer .mv-edit { display: none; font-size: 1.1rem; }
+#map-viewer[data-can-edit="1"] .mv-edit { display: inline-block; }
 #map-viewer .mv-rot { display: none; }
 #map-viewer .mv-rot[aria-pressed="true"] { background-color: var(--accent-tint); color: var(--accent); }
 @media (max-width: 720px), (max-height: 500px) and (pointer: coarse) {
