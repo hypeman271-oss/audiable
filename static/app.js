@@ -24798,7 +24798,7 @@ async function _animSavePlateForSentence(opts) {
     });
   });
   // Rebuild the reading view so the plate shows now (preserving the
-  // reader's place), push it cross-device, refresh the 🗺 button.
+  // reader's place) + refresh the 🗺 button (_mutateClipAtomic already pushed).
   await _plateRefreshViews(clipId);
   _hideAnimatePalette();
   if (replaced) {
@@ -24847,7 +24847,7 @@ function _plateSame(a, b) {
 
 // Rebuild the reading view (and, through enterReadingView's wasInBookView
 // branch, the Book view) after clip.images changed, keeping the reader's
-// place; then push + refresh the 🗺 button. Shared by add / replace / remove.
+// place; then refresh the 🗺 button. Shared by add / replace / remove.
 async function _plateRefreshViews(clipId) {
   const scrollEl = document.scrollingElement || document.documentElement;
   const pageScroll = scrollEl ? scrollEl.scrollTop : 0;
@@ -24867,7 +24867,10 @@ async function _plateRefreshViews(clipId) {
     try { if (typeof _animLoadCues === "function") _animLoadCues(fresh); } catch {}
     _updateMapPeekBtn(fresh);
   }
-  try { if (typeof _syncPushClip === "function") await _syncPushClip(fresh); } catch {}
+  // v4.261: NO sync push here. _mutateClipAtomic already fires one (not
+  // awaited); the extra AWAITED push re-uploaded the whole image data URL and
+  // held every caller until the server answered — on the live site the
+  // viewer kept showing the OLD picture after ⇄ Replace until it was closed.
   return fresh;
 }
 
@@ -24883,6 +24886,7 @@ async function _plateEncodeBlob(blob) {
 async function _plateReplace(plate, file) {
   const clipId = _currentClipId;
   if (clipId == null || !plate || !file) return null;
+  setStatus("🗺 Replacing image…");
   let dataUrl;
   try {
     dataUrl = await _plateEncodeBlob(file);
